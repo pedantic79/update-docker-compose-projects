@@ -96,6 +96,11 @@ func (b *Backend) OpenProject(ctx context.Context, ref updater.ProjectRef) (upda
 	if err != nil {
 		return nil, fmt.Errorf("select running services: %w", err)
 	}
+	// Service selection does not narrow jobs, and Compose's Up registers
+	// every scheduled job in the project it receives. Jobs are not running
+	// services, so leave them as they are.
+	project.Jobs = nil
+	project.DisabledJobs = nil
 
 	service, err := b.composeForProject()
 	if err != nil {

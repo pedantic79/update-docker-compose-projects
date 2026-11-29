@@ -214,6 +214,64 @@ func TestBackendLoadsSelectedProfiledServiceWithoutItsStoppedDependency(t *testi
 	}
 }
 
+func TestBackendExcludesJobsFromSelectedProject(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	configPath := filepath.Join(workingDir, "compose.yaml")
+	config := []byte(`services:
+  web:
+    image: nginx
+jobs:
+  backup:
+    image: busybox
+    triggers:
+      schedule:
+        - cron: "0 3 * * *"
+  debug-report:
+    image: busybox
+    profiles: [debug]
+    triggers:
+      manual: true
+`)
+	if err := os.WriteFile(configPath, config, 0o600); err != nil {
+		t.Fatalf("write Compose config: %v", err)
+	}
+	service, err := compose.NewComposeService(nil)
+	if err != nil {
+		t.Fatalf("NewComposeService() error = %v", err)
+	}
+	backend := &Backend{compose: service, engine: &fakeEngine{}}
+	ref := updater.ProjectRef{
+		Name:        "scheduled",
+		ConfigPaths: []string{configPath},
+		WorkingDir:  workingDir,
+		Services:    []string{"web"},
+	}
+
+	// Guard the precondition: the loader must see both jobs, or this test
+	// would pass without exercising the exclusion.
+	loaded, err := service.LoadProject(t.Context(), projectLoadOptions(ref))
+	if err != nil {
+		t.Fatalf("LoadProject() error = %v", err)
+	}
+	if len(loaded.AllJobs()) != 2 {
+		t.Fatalf("loaded jobs = %v, want backup and debug-report", loaded.AllJobs())
+	}
+
+	session, err := backend.OpenProject(t.Context(), ref)
+	if err != nil {
+		t.Fatalf("OpenProject() error = %v", err)
+	}
+	project := projectFromSession(t, session)
+	if services := project.ServiceNames(); !slices.Equal(services, []string{"web"}) {
+		t.Fatalf("selected services = %v, want [web]", services)
+	}
+	if jobs := project.AllJobs(); len(jobs) != 0 {
+		t.Fatalf("selected project jobs = %v, want none", jobs)
+	}
+}
+
 func TestBackendPropagatesComposeAndEngineErrors(t *testing.T) {
 	t.Parallel()
 

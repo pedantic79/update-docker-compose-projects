@@ -2,8 +2,10 @@ package docker
 
 import (
 	"bytes"
-	"errors"
 	"io"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -44,22 +46,107 @@ func TestProjectEventProcessorUsesPlainOutputWhenANSIIsUnavailable(t *testing.T)
 	}
 }
 
-func TestProjectEventProcessorClearsCompletedTerminalLines(t *testing.T) {
+func TestProjectEventProcessorRedrawsTerminalRowsWithoutLosingThem(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
 
-	var output bytes.Buffer
-	out := streams.NewOut(&output)
-	out.SetIsTerminal(true)
-	projectEventProcessor(out, io.Discard).On(api.Resource{
-		ID:     "Image app",
-		Text:   "Pulled",
-		Status: api.Done,
-	})
+	synctest.Test(t, func(t *testing.T) {
+		var output bytes.Buffer
+		out := streams.NewOut(&output)
+		out.SetIsTerminal(true)
+		progress := projectEventProcessor(out, io.Discard)
 
-	if !bytes.Contains(output.Bytes(), []byte(eraseToEndOfLine)) {
-		t.Fatalf("terminal progress does not clear completed line: %q", output.String())
+		// The image ID is wider than the container ID, so the image row is
+		// unchanged when "up" redraws the block and Compose skips it.
+		progress.Start(t.Context(), "pull")
+		progress.On(api.Resource{ID: "Image ghcr.io/example/billing-api:latest", Text: "Pulled", Status: api.Done})
+		progress.Done("pull", true)
+		synctest.Wait()
+		progress.Start(t.Context(), "up")
+		progress.On(api.Resource{ID: "Container billing-web-1", Text: "Recreated", Status: api.Done})
+		progress.Done("up", true)
+		synctest.Wait()
+
+		screen := renderTerminal(output.String())
+		if !slices.ContainsFunc(screen, func(row string) bool {
+			return strings.Contains(row, "Image ghcr.io/example/billing-api:latest")
+		}) {
+			t.Fatalf("unchanged pull row was erased; screen:\n%s", strings.Join(screen, "\n"))
+		}
+		if !slices.ContainsFunc(screen, func(row string) bool {
+			return strings.Contains(row, "Container billing-web-1")
+		}) {
+			t.Fatalf("up row is missing; screen:\n%s", strings.Join(screen, "\n"))
+		}
+		header := screen[0]
+		if !strings.Contains(header, "up") || strings.Contains(header, "pull") {
+			t.Fatalf("header = %q, want the up header without stale pull text", header)
+		}
+	})
+}
+
+// renderTerminal replays the subset of ANSI output used by Compose's progress
+// renderer and returns the visible rows with trailing spaces trimmed.
+func renderTerminal(output string) []string {
+	var rows [][]rune
+	row, col := 0, 0
+	ensureRow := func() {
+		for len(rows) <= row {
+			rows = append(rows, nil)
+		}
 	}
+	input := []rune(output)
+	for i := 0; i < len(input); i++ {
+		switch r := input[i]; {
+		case r == '\x1b' && i+1 < len(input) && input[i+1] == '[':
+			j := i + 2
+			for j < len(input) && (input[j] < '@' || input[j] > '~') {
+				j++
+			}
+			if j == len(input) {
+				return trimRows(rows)
+			}
+			n, err := strconv.Atoi(string(input[i+2 : j]))
+			if err != nil {
+				n = 0
+			}
+			switch input[j] {
+			case 'A':
+				row = max(row-max(n, 1), 0)
+			case 'G':
+				col = max(n-1, 0)
+			case 'K':
+				ensureRow()
+				if n == 2 {
+					rows[row] = nil
+				} else if col < len(rows[row]) {
+					rows[row] = rows[row][:col]
+				}
+			}
+			i = j
+		case r == '\n':
+			row++
+			col = 0
+		case r == '\r':
+			col = 0
+		default:
+			ensureRow()
+			for len(rows[row]) <= col {
+				rows[row] = append(rows[row], ' ')
+			}
+			rows[row][col] = r
+			col++
+		}
+	}
+	return trimRows(rows)
+}
+
+func trimRows(rows [][]rune) []string {
+	result := make([]string, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, strings.TrimRight(string(row), " "))
+	}
+	return result
 }
 
 func TestProjectEventProcessorKeepsTerminalProgressScopedToProject(t *testing.T) {
@@ -100,115 +187,4 @@ func TestProjectEventProcessorKeepsTerminalProgressScopedToProject(t *testing.T)
 			t.Fatalf("second project progress includes stale first project: %q", output.String())
 		}
 	})
-}
-
-func TestLineClearingWriterClearsEveryCompletedLine(t *testing.T) {
-	t.Parallel()
-
-	var output bytes.Buffer
-	writer := lineClearingWriter{out: &output}
-	input := []byte("[+] pull 1/1\n[+] up 2/2\ntail")
-
-	n, err := writer.Write(input)
-	if err != nil {
-		t.Fatalf("Write() error = %v", err)
-	}
-	if n != len(input) {
-		t.Fatalf("Write() = %d, want %d", n, len(input))
-	}
-	want := "[+] pull 1/1\x1b[K\n[+] up 2/2\x1b[K\ntail"
-	if output.String() != want {
-		t.Fatalf("output = %q, want %q", output.String(), want)
-	}
-}
-
-func TestLineClearingWriterPropagatesOutputFailures(t *testing.T) {
-	t.Parallel()
-
-	writeErr := errors.New("terminal disconnected")
-	tests := []struct {
-		name        string
-		input       string
-		failCall    int
-		wantWritten int
-	}{
-		{name: "line content", input: "header\n", failCall: 1},
-		{name: "erase sequence", input: "header\n", failCall: 2, wantWritten: len("header")},
-		{name: "newline", input: "header\n", failCall: 3, wantWritten: len("header")},
-		{name: "incomplete line", input: "tail", failCall: 1},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-
-			writer := lineClearingWriter{out: &failOnCallWriter{
-				failCall: test.failCall,
-				err:      writeErr,
-			}}
-			n, err := writer.Write([]byte(test.input))
-			if !errors.Is(err, writeErr) {
-				t.Fatalf("Write() error = %v, want %v", err, writeErr)
-			}
-			if n != test.wantWritten {
-				t.Fatalf("Write() = %d, want %d", n, test.wantWritten)
-			}
-		})
-	}
-}
-
-func TestLineClearingWriterReportsShortWrites(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name        string
-		input       string
-		shortCall   int
-		wantWritten int
-	}{
-		{name: "line content", input: "header\n", shortCall: 1, wantWritten: len("header") - 1},
-		{name: "erase sequence", input: "header\n", shortCall: 2, wantWritten: len("header")},
-		{name: "newline", input: "header\n", shortCall: 3, wantWritten: len("header")},
-		{name: "incomplete line", input: "tail", shortCall: 1, wantWritten: len("tail") - 1},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-
-			writer := lineClearingWriter{out: &shortOnCallWriter{shortCall: test.shortCall}}
-			n, err := writer.Write([]byte(test.input))
-			if !errors.Is(err, io.ErrShortWrite) {
-				t.Fatalf("Write() error = %v, want %v", err, io.ErrShortWrite)
-			}
-			if n != test.wantWritten {
-				t.Fatalf("Write() = %d, want %d", n, test.wantWritten)
-			}
-		})
-	}
-}
-
-type failOnCallWriter struct {
-	calls    int
-	failCall int
-	err      error
-}
-
-func (w *failOnCallWriter) Write(p []byte) (int, error) {
-	w.calls++
-	if w.calls == w.failCall {
-		return 0, w.err
-	}
-	return len(p), nil
-}
-
-type shortOnCallWriter struct {
-	calls     int
-	shortCall int
-}
-
-func (w *shortOnCallWriter) Write(p []byte) (int, error) {
-	w.calls++
-	if w.calls == w.shortCall {
-		return len(p) - 1, nil
-	}
-	return len(p), nil
 }
