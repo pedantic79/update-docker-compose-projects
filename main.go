@@ -23,6 +23,9 @@ type backendFactory func() (backendCloser, error)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// The first signal requests a graceful stop. Restore default signal
+	// handling afterwards so a second signal terminates a stuck operation.
+	context.AfterFunc(ctx, stop)
 	code := runCommand(ctx, os.Stdout, os.Stderr, func() (backendCloser, error) {
 		return dockerbackend.New()
 	})
