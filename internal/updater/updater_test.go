@@ -18,6 +18,9 @@ func TestProjectRefEligible(t *testing.T) {
 	if !(ProjectRef{Services: []string{"web"}}).Eligible() {
 		t.Fatal("project with a running service should be eligible")
 	}
+	if (ProjectRef{Services: []string{"web"}, Err: errors.New("bad labels")}).Eligible() {
+		t.Fatal("project that failed discovery should not be eligible")
+	}
 }
 
 func TestRunConvergesEligibleProjectsAndSkipsStoppedProjects(t *testing.T) {
@@ -165,6 +168,65 @@ func TestRunIsolatesAndAggregatesProjectFailures(t *testing.T) {
 	}
 	if !result.Pruned || countCalls(backend.calls, "prune") != 1 {
 		t.Fatal("pull attempts should cause exactly one final prune")
+	}
+}
+
+func TestRunReportsProjectDiscoveryFailuresWithoutMutation(t *testing.T) {
+	t.Parallel()
+
+	labelErr := errors.New("inconsistent labels")
+	backend := &fakeBackend{projects: []ProjectRef{
+		// Services are ignored when discovery failed: the launch metadata
+		// cannot be trusted.
+		{Name: "broken", Status: "running(2)", Services: []string{"web"}, Err: labelErr},
+		{Name: "healthy", Services: []string{"web"}},
+	}}
+	reporter := &recordingReporter{}
+
+	result, err := New(backend, reporter).Run(t.Context())
+	if !errors.Is(err, labelErr) {
+		t.Fatalf("Run() error = %v, want discovery error", err)
+	}
+	if want := `project "broken": discover: inconsistent labels`; err.Error() != want {
+		t.Fatalf("Run() error = %q, want %q", err, want)
+	}
+
+	wantCalls := []string{"discover", "open:healthy", "pull:healthy", "up:healthy", "prune"}
+	if !slices.Equal(backend.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", backend.calls, wantCalls)
+	}
+	if got := statuses(result.Projects); !slices.Equal(got, []ProjectStatus{ProjectFailed, ProjectConverged}) {
+		t.Fatalf("statuses = %v", got)
+	}
+	if !errors.Is(result.Projects[0].Err, labelErr) {
+		t.Fatalf("broken project Err = %v", result.Projects[0].Err)
+	}
+	wantEvents := []string{
+		"start:broken", "finish:broken:failed",
+		"start:healthy", "finish:healthy:converged",
+		"prune:start", "prune:finish:ok",
+	}
+	if !slices.Equal(reporter.events, wantEvents) {
+		t.Fatalf("reporter events = %v, want %v", reporter.events, wantEvents)
+	}
+}
+
+func TestRunDoesNotPruneWhenOnlyDiscoveryFailed(t *testing.T) {
+	t.Parallel()
+
+	backend := &fakeBackend{projects: []ProjectRef{
+		{Name: "broken", Err: errors.New("list containers failed")},
+	}}
+
+	result, err := New(backend, nil).Run(t.Context())
+	if err == nil {
+		t.Fatal("Run() error = nil, want discovery error")
+	}
+	if !slices.Equal(backend.calls, []string{"discover"}) {
+		t.Fatalf("calls = %v, want discovery only", backend.calls)
+	}
+	if result.PruneAttempted {
+		t.Fatal("prune should require a pull attempt")
 	}
 }
 
@@ -487,6 +549,16 @@ func TestRunHandlesReporterFailuresAtOperationBoundaries(t *testing.T) {
 			failedEvents: []string{"finish:first:skipped"},
 			projects: []ProjectRef{
 				{Name: "first"},
+				{Name: "second", Services: []string{"worker"}},
+			},
+			wantCalls:    []string{"discover"},
+			wantProjects: 1,
+		},
+		{
+			name:         "failed discovery finish stops before later mutation",
+			failedEvents: []string{"finish:first:failed"},
+			projects: []ProjectRef{
+				{Name: "first", Err: errors.New("bad labels")},
 				{Name: "second", Services: []string{"worker"}},
 			},
 			wantCalls:    []string{"discover"},

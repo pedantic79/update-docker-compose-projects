@@ -35,12 +35,9 @@ func TestProjectRefFromContainersPreservesMetadataAndTypedState(t *testing.T) {
 		State:  container.StateRunning,
 	}
 
-	got, err := projectRefFromContainers("billing", []api.ContainerSummary{
+	got := projectRefFromContainers("billing", []api.ContainerSummary{
 		worker, oneOff, web, webRunningReplica, secondWebRunningReplica,
 	})
-	if err != nil {
-		t.Fatalf("projectRefFromContainers() error = %v", err)
-	}
 	want := updater.ProjectRef{
 		Name:        "billing",
 		Status:      "exited(1), paused(1), running(2)",
@@ -57,16 +54,42 @@ func TestProjectRefFromContainersPreservesMetadataAndTypedState(t *testing.T) {
 func TestProjectRefFromContainersOnlyOneOffIsSkipped(t *testing.T) {
 	t.Parallel()
 
-	got, err := projectRefFromContainers("tools", []api.ContainerSummary{{
+	got := projectRefFromContainers("tools", []api.ContainerSummary{{
 		ID:     "run-1",
 		Labels: map[string]string{api.OneoffLabel: "true"},
 		State:  container.StateRunning,
 	}})
-	if err != nil {
-		t.Fatalf("projectRefFromContainers() error = %v", err)
-	}
 	if !reflect.DeepEqual(got, updater.ProjectRef{Name: "tools"}) {
 		t.Fatalf("project ref = %#v", got)
+	}
+}
+
+func TestProjectRefFromContainersSkipsJobRunAndRelayContainers(t *testing.T) {
+	t.Parallel()
+
+	web := composeContainer("web-1", "app", "web", container.StateRunning)
+	web.Labels[api.EnvironmentFileLabel] = "/srv/app/prod.env"
+	// Compose labels job runs and provider relays like services, but records
+	// no environment files on them. The engine adds the job run label, and
+	// Compose detects it by presence alone.
+	jobRun := composeContainer("job-run-1", "app", "nightly-backup", container.StateRunning)
+	jobRun.Labels[jobRunLabel] = "job-id"
+	finishedJobRun := composeContainer("job-run-0", "app", "nightly-backup", container.StateExited)
+	finishedJobRun.Labels[jobRunLabel] = ""
+	relay := composeContainer("relay-1", "app", "model", container.StateRunning)
+	relay.Labels[api.RelayLabel] = "routes-hash"
+
+	got := projectRefFromContainers("app", []api.ContainerSummary{jobRun, finishedJobRun, relay, web})
+	want := updater.ProjectRef{
+		Name:        "app",
+		Status:      "running(1)",
+		ConfigPaths: []string{"/srv/app/compose.yml"},
+		WorkingDir:  "/srv/app",
+		EnvFiles:    []string{"/srv/app/prod.env"},
+		Services:    []string{"web"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("project ref = %#v, want %#v", got, want)
 	}
 }
 
@@ -80,10 +103,7 @@ func TestProjectRefFromContainersUsesOnlyRunningContainerMetadata(t *testing.T) 
 	delete(stopped.Labels, api.WorkingDirLabel)
 	delete(stopped.Labels, api.ServiceLabel)
 
-	got, err := projectRefFromContainers("app", []api.ContainerSummary{stopped, running, runningWorker})
-	if err != nil {
-		t.Fatalf("projectRefFromContainers() error = %v", err)
-	}
+	got := projectRefFromContainers("app", []api.ContainerSummary{stopped, running, runningWorker})
 	want := updater.ProjectRef{
 		Name:        "app",
 		Status:      "exited(1), running(2)",
@@ -105,10 +125,7 @@ func TestProjectRefFromContainersSkipsStoppedProjectWithoutMetadata(t *testing.T
 		State:  container.StateExited,
 	}
 
-	got, err := projectRefFromContainers("app", []api.ContainerSummary{stopped})
-	if err != nil {
-		t.Fatalf("projectRefFromContainers() error = %v", err)
-	}
+	got := projectRefFromContainers("app", []api.ContainerSummary{stopped})
 	want := updater.ProjectRef{Name: "app", Status: "exited(1)"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("project ref = %#v, want %#v", got, want)
@@ -122,6 +139,7 @@ func TestProjectRefFromContainersRejectsInvalidMetadata(t *testing.T) {
 		name       string
 		containers func() []api.ContainerSummary
 		wantError  string
+		wantStatus string
 	}{
 		{
 			name: "missing required label",
@@ -130,14 +148,16 @@ func TestProjectRefFromContainersRejectsInvalidMetadata(t *testing.T) {
 				delete(value.Labels, api.WorkingDirLabel)
 				return []api.ContainerSummary{value}
 			},
-			wantError: "missing label \"" + api.WorkingDirLabel + "\"",
+			wantError:  "missing label \"" + api.WorkingDirLabel + "\"",
+			wantStatus: "running(1)",
 		},
 		{
 			name: "wrong project",
 			containers: func() []api.ContainerSummary {
 				return []api.ContainerSummary{composeContainer("web-1", "other", "web", container.StateRunning)}
 			},
-			wantError: "project label is \"other\"",
+			wantError:  "project label is \"other\", want \"app\"",
+			wantStatus: "running(1)",
 		},
 		{
 			name: "inconsistent config files",
@@ -147,7 +167,8 @@ func TestProjectRefFromContainersRejectsInvalidMetadata(t *testing.T) {
 				second.Labels[api.ConfigFilesLabel] = "/different.yml"
 				return []api.ContainerSummary{first, second}
 			},
-			wantError: "inconsistent label \"" + api.ConfigFilesLabel + "\"",
+			wantError:  "inconsistent label \"" + api.ConfigFilesLabel + "\"",
+			wantStatus: "running(2)",
 		},
 		{
 			name: "inconsistent environment files",
@@ -157,19 +178,26 @@ func TestProjectRefFromContainersRejectsInvalidMetadata(t *testing.T) {
 				second.Labels[api.EnvironmentFileLabel] = "/different.env"
 				return []api.ContainerSummary{first, second}
 			},
-			wantError: "inconsistent label \"" + api.EnvironmentFileLabel + "\"",
+			wantError:  "inconsistent label \"" + api.EnvironmentFileLabel + "\"",
+			wantStatus: "running(2)",
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := projectRefFromContainers("app", test.containers())
-			if err == nil || !strings.Contains(err.Error(), test.wantError) {
-				t.Fatalf("error = %v, want substring %q", err, test.wantError)
+			got := projectRefFromContainers("app", test.containers())
+			if got.Err == nil || !strings.Contains(got.Err.Error(), test.wantError) {
+				t.Fatalf("Err = %v, want substring %q", got.Err, test.wantError)
 			}
-			if !strings.Contains(err.Error(), "project \"app\"") {
-				t.Fatalf("error %q does not identify project", err)
+			// The project keeps its identity and display state, but no launch
+			// metadata, so it cannot be updated from inconsistent labels.
+			want := updater.ProjectRef{Name: "app", Status: test.wantStatus, Err: got.Err}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("project ref = %#v, want %#v", got, want)
+			}
+			if got.Eligible() {
+				t.Fatal("project with invalid metadata should not be eligible")
 			}
 		})
 	}
@@ -207,34 +235,89 @@ func TestDiscoverProjectsUsesTypedContainersAndSortsResults(t *testing.T) {
 	}
 }
 
-func TestDiscoverProjectsReturnsListAndProjectErrors(t *testing.T) {
+func TestDiscoverProjectsListFailureIsFatal(t *testing.T) {
 	t.Parallel()
 
 	listErr := errors.New("list failed")
 	backend := &Backend{compose: &fakeCompose{listErr: listErr}, engine: &fakeEngine{}}
-	if _, err := backend.DiscoverProjects(t.Context()); !errors.Is(err, listErr) {
+	refs, err := backend.DiscoverProjects(t.Context())
+	if !errors.Is(err, listErr) || !strings.Contains(err.Error(), "list projects") {
 		t.Fatalf("list error = %v", err)
 	}
+	if refs != nil {
+		t.Fatalf("refs = %#v, want nil", refs)
+	}
+}
+
+func TestDiscoverProjectsIsolatesProjectFailures(t *testing.T) {
+	t.Parallel()
 
 	psErr := errors.New("ps failed")
-	backend = &Backend{compose: &fakeCompose{
-		stacks:   []api.Stack{{Name: "app"}},
-		psErrors: map[string]error{"app": psErr},
+	invalid := composeContainer("invalid-web", "invalid", "web", container.StateRunning)
+	delete(invalid.Labels, api.ConfigFilesLabel)
+	backend := &Backend{compose: &fakeCompose{
+		stacks: []api.Stack{
+			{Name: "valid"},
+			{Name: "ps-fails", Status: "running(1)"},
+			{Name: "invalid"},
+		},
+		containers: map[string][]api.ContainerSummary{
+			"valid":   {composeContainer("valid-web", "valid", "web", container.StateRunning)},
+			"invalid": {invalid},
+		},
+		psErrors: map[string]error{"ps-fails": psErr},
 	}, engine: &fakeEngine{}}
-	_, err := backend.DiscoverProjects(t.Context())
-	if !errors.Is(err, psErr) || !strings.Contains(err.Error(), "project \"app\"") {
-		t.Fatalf("project list error = %v", err)
+
+	refs, err := backend.DiscoverProjects(t.Context())
+	if err != nil {
+		t.Fatalf("DiscoverProjects() error = %v, want per-project errors", err)
+	}
+	if len(refs) != 3 {
+		t.Fatalf("refs = %#v, want one per project", refs)
+	}
+	if got := []string{refs[0].Name, refs[1].Name, refs[2].Name}; !slices.Equal(got, []string{"invalid", "ps-fails", "valid"}) {
+		t.Fatalf("project order = %v", got)
 	}
 
-	invalid := composeContainer("web-1", "app", "web", container.StateRunning)
-	delete(invalid.Labels, api.ConfigFilesLabel)
-	backend = &Backend{compose: &fakeCompose{
-		stacks:     []api.Stack{{Name: "app"}},
-		containers: map[string][]api.ContainerSummary{"app": {invalid}},
-	}, engine: &fakeEngine{}}
-	_, err = backend.DiscoverProjects(t.Context())
-	if err == nil || !strings.Contains(err.Error(), "missing label") {
-		t.Fatalf("metadata error = %v", err)
+	if err := refs[0].Err; err == nil || !strings.Contains(err.Error(), "missing label") {
+		t.Fatalf("invalid project Err = %v", err)
+	}
+	if refs[0].Status != "running(1)" || refs[0].Eligible() {
+		t.Fatalf("invalid project = %#v", refs[0])
+	}
+
+	if err := refs[1].Err; !errors.Is(err, psErr) || !strings.Contains(err.Error(), "list containers") {
+		t.Fatalf("ps-fails project Err = %v", err)
+	}
+	if refs[1].Status != "running(1)" || refs[1].Eligible() {
+		t.Fatalf("ps-fails project = %#v", refs[1])
+	}
+
+	if refs[2].Err != nil || !refs[2].Eligible() {
+		t.Fatalf("valid project = %#v", refs[2])
+	}
+}
+
+func TestDiscoverProjectsStopsWhenContainerListingObservesCancellation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	compose := &fakeCompose{
+		stacks:   []api.Stack{{Name: "first"}, {Name: "second"}},
+		psErrors: map[string]error{"first": errors.New("request aborted")},
+		afterPs:  func(string) { cancel() },
+	}
+	backend := &Backend{compose: compose, engine: &fakeEngine{}}
+
+	refs, err := backend.DiscoverProjects(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("DiscoverProjects() error = %v, want canceled", err)
+	}
+	if refs != nil {
+		t.Fatalf("refs = %#v, want nil", refs)
+	}
+	if _, ok := compose.psOptions["second"]; ok {
+		t.Fatal("Ps called for second project after cancellation")
 	}
 }
 
@@ -308,6 +391,7 @@ type fakeCompose struct {
 	containers  map[string][]api.ContainerSummary
 	psErrors    map[string]error
 	psOptions   map[string]api.PsOptions
+	afterPs     func(string)
 	loadResult  *types.Project
 	loadErr     error
 	loadOptions api.ProjectLoadOptions
@@ -329,6 +413,9 @@ func (f *fakeCompose) Ps(_ context.Context, project string, options api.PsOption
 		f.psOptions = map[string]api.PsOptions{}
 	}
 	f.psOptions[project] = options
+	if f.afterPs != nil {
+		f.afterPs(project)
+	}
 	return f.containers[project], f.psErrors[project]
 }
 

@@ -15,7 +15,7 @@ import (
 func (b *Backend) DiscoverProjects(ctx context.Context) ([]updater.ProjectRef, error) {
 	stacks, err := b.compose.List(ctx, api.ListOptions{All: true})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list projects: %w", err)
 	}
 
 	refs := make([]updater.ProjectRef, 0, len(stacks))
@@ -26,14 +26,20 @@ func (b *Backend) DiscoverProjects(ctx context.Context) ([]updater.ProjectRef, e
 
 		containers, err := b.compose.Ps(ctx, stack.Name, api.PsOptions{All: true})
 		if err != nil {
-			return nil, fmt.Errorf("project %q: list containers: %w", stack.Name, err)
+			// Cancellation ends discovery. Any other failure belongs to this
+			// project alone, so the remaining projects can still be updated.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			refs = append(refs, updater.ProjectRef{
+				Name:   stack.Name,
+				Status: stack.Status,
+				Err:    fmt.Errorf("list containers: %w", err),
+			})
+			continue
 		}
 
-		ref, err := projectRefFromContainers(stack.Name, containers)
-		if err != nil {
-			return nil, err
-		}
-		refs = append(refs, ref)
+		refs = append(refs, projectRefFromContainers(stack.Name, containers))
 	}
 
 	slices.SortFunc(refs, func(a, b updater.ProjectRef) int {
@@ -42,46 +48,80 @@ func (b *Backend) DiscoverProjects(ctx context.Context) ([]updater.ProjectRef, e
 	return refs, nil
 }
 
-func projectRefFromContainers(projectName string, containers []api.ContainerSummary) (updater.ProjectRef, error) {
+// jobRunLabel is the Docker Engine's reserved label on containers started by
+// a Compose job run. Compose labels these containers like services, using the
+// job name as the service, but excludes them from convergence. They are not
+// services and must not be selected for update.
+const jobRunLabel = "com.docker.job.id"
+
+// isServiceContainer reports whether a container belongs to a long-running
+// Compose service, rather than to `compose run`, a job run, or the network
+// relay Compose deploys for a provider-managed service. A relay is not the
+// service's workload, and it does not record the project's environment files.
+func isServiceContainer(summary api.ContainerSummary) bool {
+	if strings.EqualFold(summary.Labels[api.OneoffLabel], "true") {
+		return false
+	}
+	if _, isJobRun := summary.Labels[jobRunLabel]; isJobRun {
+		return false
+	}
+	_, isRelay := summary.Labels[api.RelayLabel]
+	return !isRelay
+}
+
+// projectRefFromContainers describes one project from its containers. Invalid
+// launch metadata is recorded in the returned ref's Err, so one misconfigured
+// project does not prevent the others from being updated.
+func projectRefFromContainers(projectName string, containers []api.ContainerSummary) updater.ProjectRef {
 	ref := updater.ProjectRef{Name: projectName}
-	var baseline *containerMetadata
-	running := map[string]struct{}{}
 	states := map[string]int{}
+	var running []api.ContainerSummary
 
 	for _, summary := range containers {
-		if strings.EqualFold(summary.Labels[api.OneoffLabel], "true") {
+		if !isServiceContainer(summary) {
 			continue
 		}
 		states[string(summary.State)]++
-		if summary.State != container.StateRunning {
-			continue
+		if summary.State == container.StateRunning {
+			running = append(running, summary)
 		}
-
-		current, err := metadataFromContainer(projectName, summary)
-		if err != nil {
-			return updater.ProjectRef{}, err
-		}
-		if baseline == nil {
-			baseline = &current
-		} else if err := baseline.matchesProjectConfig(projectName, summary.ID, current); err != nil {
-			return updater.ProjectRef{}, err
-		}
-
-		running[current.service] = struct{}{}
 	}
 
 	ref.Status = formatStateCounts(states)
-	// Projects without running containers are valid discovery results, but they
-	// do not need launch metadata because the updater will report them as skipped.
-	if baseline == nil {
-		return ref, nil
+	if err := applyLaunchMetadata(&ref, running); err != nil {
+		ref.Err = err
+	}
+	return ref
+}
+
+// applyLaunchMetadata records the launch metadata shared by a project's
+// running containers. Projects without running containers need none because
+// the updater reports them as skipped. On error, ref is left unchanged.
+func applyLaunchMetadata(ref *updater.ProjectRef, running []api.ContainerSummary) error {
+	if len(running) == 0 {
+		return nil
+	}
+
+	var baseline containerMetadata
+	services := map[string]struct{}{}
+	for i, summary := range running {
+		current, err := metadataFromContainer(ref.Name, summary)
+		if err != nil {
+			return err
+		}
+		if i == 0 {
+			baseline = current
+		} else if err := baseline.matchesProjectConfig(summary.ID, current); err != nil {
+			return err
+		}
+		services[current.service] = struct{}{}
 	}
 
 	ref.ConfigPaths = splitLabelList(baseline.configFiles)
 	ref.WorkingDir = baseline.workingDir
 	ref.EnvFiles = splitLabelList(baseline.envFiles)
-	ref.Services = slices.Sorted(maps.Keys(running))
-	return ref, nil
+	ref.Services = slices.Sorted(maps.Keys(services))
+	return nil
 }
 
 func formatStateCounts(states map[string]int) string {
@@ -111,8 +151,7 @@ func metadataFromContainer(projectName string, summary api.ContainerSummary) (co
 	for _, label := range required {
 		if summary.Labels[label] == "" {
 			return containerMetadata{}, fmt.Errorf(
-				"project %q: container %q: missing label %q",
-				projectName,
+				"container %q: missing label %q",
 				summary.ID,
 				label,
 			)
@@ -121,10 +160,10 @@ func metadataFromContainer(projectName string, summary api.ContainerSummary) (co
 
 	if actual := summary.Labels[api.ProjectLabel]; actual != projectName {
 		return containerMetadata{}, fmt.Errorf(
-			"project %q: container %q: project label is %q",
-			projectName,
+			"container %q: project label is %q, want %q",
 			summary.ID,
 			actual,
+			projectName,
 		)
 	}
 
@@ -136,11 +175,7 @@ func metadataFromContainer(projectName string, summary api.ContainerSummary) (co
 	}, nil
 }
 
-func (m containerMetadata) matchesProjectConfig(
-	projectName string,
-	containerID string,
-	other containerMetadata,
-) error {
+func (m containerMetadata) matchesProjectConfig(containerID string, other containerMetadata) error {
 	checks := []struct {
 		label string
 		left  string
@@ -153,8 +188,7 @@ func (m containerMetadata) matchesProjectConfig(
 	for _, check := range checks {
 		if check.left != check.right {
 			return fmt.Errorf(
-				"project %q: container %q: inconsistent label %q",
-				projectName,
+				"container %q: inconsistent label %q",
 				containerID,
 				check.label,
 			)

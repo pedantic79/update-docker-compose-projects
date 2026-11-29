@@ -16,12 +16,17 @@ type ProjectRef struct {
 	WorkingDir  string
 	EnvFiles    []string
 	Services    []string
+	// Err records why this project could not be discovered. The updater
+	// reports such a project as failed without changing it, while the rest of
+	// the batch proceeds.
+	Err error
 }
 
-// Eligible reports whether the project has at least one running service to
-// converge. Intentionally stopped services are not selected for update.
+// Eligible reports whether the project was discovered and has at least one
+// running service to converge. Intentionally stopped services are not
+// selected for update.
 func (p ProjectRef) Eligible() bool {
-	return len(p.Services) > 0
+	return p.Err == nil && len(p.Services) > 0
 }
 
 // Backend is the narrow boundary between update policy and Docker/Compose.
@@ -85,6 +90,8 @@ func New(backend Backend, reporter Reporter) *Updater {
 
 // Run discovers the complete batch before making changes, isolates failures
 // to individual projects, and returns all failures as an errors.Join tree.
+// Only a failure to discover the batch itself stops the run before any change;
+// a project that could not be discovered is reported as failed.
 func (u *Updater) Run(ctx context.Context) (RunResult, error) {
 	var result RunResult
 	if err := ctx.Err(); err != nil {
@@ -110,6 +117,16 @@ func (u *Updater) Run(ctx context.Context) (RunResult, error) {
 		}
 
 		projectResult := ProjectResult{Name: ref.Name}
+		if ref.Err != nil {
+			projectResult.Status = ProjectFailed
+			projectResult.Err = fmt.Errorf("project %q: discover: %w", ref.Name, ref.Err)
+			runErrors = append(runErrors, projectResult.Err)
+			if err := u.finishProject(&result, projectResult); err != nil {
+				runErrors = append(runErrors, err)
+				break
+			}
+			continue
+		}
 		if !ref.Eligible() {
 			projectResult.Status = ProjectSkipped
 			projectResult.Reason = "no running services"

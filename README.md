@@ -10,8 +10,14 @@ Updates the currently running services in Docker Compose projects:
    diverged are recreated.
 5. Prunes unused images once after at least one pull attempt.
 
-Failures are isolated by project. The updater attempts the remaining projects,
-performs final cleanup when appropriate, and exits nonzero with all errors.
+Failures are isolated by project. A project whose containers cannot be listed
+or carry inconsistent Compose metadata is reported as failed and left
+untouched; only a failure to list the projects themselves stops the run. The
+updater attempts the remaining projects, performs final cleanup when
+appropriate, and exits nonzero with all errors. Containers started by
+`compose run`, Compose job runs, and provider relay containers are not running
+services and are never selected. Compose jobs are left untouched: updating a
+project does not register, change, or run its jobs.
 Each project is printed before its work begins, and its pull and convergence
 progress share one project-scoped Compose renderer before the next project
 starts with a fresh renderer.
