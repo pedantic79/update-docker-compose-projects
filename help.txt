@@ -1,0 +1,14 @@
+Usage: update-docker-compose-projects [flag]
+
+Pulls new images for the running services of every Docker Compose project on the
+Docker host, recreates the ones that changed, then prunes dangling images.
+
+With no flag, the update starts immediately, without confirmation.
+
+Flags:
+  --dry-run      List the projects and services that would be updated; change nothing
+  --agent-help   Print the full guide for AI agents and scripts: exact behavior,
+                 requirements, output and exit codes
+  -h, --help     Print this help
+
+AI agents: read --agent-help before running this command.

@@ -21,7 +21,7 @@ func TestRunCommandRendersSuccessfulRunWithoutDocker(t *testing.T) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	code := runCommand(t.Context(), &stdout, &stderr, func() (backendCloser, error) {
+	code := runCommand(t.Context(), nil, &stdout, &stderr, func() (backendCloser, error) {
 		return backend, nil
 	})
 
@@ -54,7 +54,7 @@ func TestRunCommandReportsPruneFailureWithoutSuccessOutput(t *testing.T) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	code := runCommand(t.Context(), &stdout, &stderr, func() (backendCloser, error) {
+	code := runCommand(t.Context(), nil, &stdout, &stderr, func() (backendCloser, error) {
 		return backend, nil
 	})
 
@@ -75,7 +75,7 @@ func TestRunCommandReportsInitializationFailure(t *testing.T) {
 	initErr := errors.New("invalid context")
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	code := runCommand(t.Context(), &stdout, &stderr, func() (backendCloser, error) {
+	code := runCommand(t.Context(), nil, &stdout, &stderr, func() (backendCloser, error) {
 		return nil, initErr
 	})
 
@@ -96,7 +96,7 @@ func TestRunCommandReportsOutputFailure(t *testing.T) {
 	}
 	var stderr bytes.Buffer
 
-	code := runCommand(t.Context(), failingWriter{err: writeErr}, &stderr, func() (backendCloser, error) {
+	code := runCommand(t.Context(), nil, failingWriter{err: writeErr}, &stderr, func() (backendCloser, error) {
 		return backend, nil
 	})
 
@@ -111,6 +111,144 @@ func TestRunCommandReportsOutputFailure(t *testing.T) {
 	}
 	if backend.openCalls != 0 {
 		t.Fatalf("open calls = %d, want none after project-heading failure", backend.openCalls)
+	}
+}
+
+func TestRunCommandPrintsHelpWithoutDocker(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"--help"}, want: helpText},
+		{args: []string{"-h"}, want: helpText},
+		{args: []string{"--agent-help"}, want: agentHelpText},
+	}
+
+	for _, test := range tests {
+		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
+			t.Parallel()
+
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+			code := runCommand(t.Context(), test.args, &stdout, &stderr, unexpectedBackend(t))
+
+			if code != 0 {
+				t.Fatalf("runCommand() = %d, want 0", code)
+			}
+			if stdout.String() != test.want || stderr.Len() != 0 {
+				t.Fatalf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestRunCommandRejectsUnknownArgumentsWithoutDocker(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "flag", args: []string{"--dryrun"}, want: `unknown argument "--dryrun"`},
+		{name: "positional", args: []string{"app"}, want: `unknown argument "app"`},
+		{name: "disabled dry run", args: []string{"--dry-run=false"}, want: `unknown argument "--dry-run=false"`},
+		{name: "terminator", args: []string{"--"}, want: `unknown argument "--"`},
+		{name: "extra argument", args: []string{"--help", "app"}, want: "at most one flag"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+			code := runCommand(t.Context(), test.args, &stdout, &stderr, unexpectedBackend(t))
+
+			if code != 2 {
+				t.Fatalf("runCommand() = %d, want 2", code)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want empty", stdout.String())
+			}
+			for _, want := range []string{test.want, "--help"} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr %q does not contain %q", stderr.String(), want)
+				}
+			}
+		})
+	}
+}
+
+func TestRunCommandDryRunListsProjectsWithoutChanges(t *testing.T) {
+	t.Parallel()
+
+	backend := &commandBackend{projects: []updater.ProjectRef{
+		{Name: "broken", Status: "running(1)", Err: errors.New("bad labels")},
+		{Name: "running", Status: "running(2)", Services: []string{"db", "web"}},
+		{Name: "stopped", Status: "exited(1)"},
+	}}
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := runCommand(t.Context(), []string{"--dry-run"}, &stdout, &stderr, func() (backendCloser, error) {
+		return backend, nil
+	})
+
+	if code != 1 {
+		t.Fatalf("runCommand() = %d, want 1 for the broken project", code)
+	}
+	wantStdout := "Dry run: nothing will be changed.\n\n" +
+		"Name:broken, Status:running(1)\n\n" +
+		"Name:running, Status:running(2)\n" +
+		"would update: db, web\n\n" +
+		"Name:stopped, Status:exited(1)\n"
+	if stdout.String() != wantStdout {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), wantStdout)
+	}
+	wantStderr := "skipping stopped: no running services\n" +
+		"project \"broken\": discover: bad labels\n"
+	if stderr.String() != wantStderr {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), wantStderr)
+	}
+	if backend.openCalls != 0 || backend.closeCalls != 1 {
+		t.Fatalf("open calls = %d, close calls = %d, want 0 and 1", backend.openCalls, backend.closeCalls)
+	}
+}
+
+func TestRunCommandDryRunReportsOutputFailure(t *testing.T) {
+	t.Parallel()
+
+	backend := &commandBackend{}
+	var stderr bytes.Buffer
+	stdout := failingWriter{err: errors.New("broken pipe")}
+
+	code := runCommand(t.Context(), []string{"--dry-run"}, stdout, &stderr, func() (backendCloser, error) {
+		return backend, nil
+	})
+
+	if code != 1 || !strings.Contains(stderr.String(), "write stdout: broken pipe") {
+		t.Fatalf("runCommand() = %d, stderr = %q", code, stderr.String())
+	}
+	if backend.closeCalls != 1 {
+		t.Fatalf("close calls = %d, want 1", backend.closeCalls)
+	}
+}
+
+func TestRunCommandReportsHelpOutputFailure(t *testing.T) {
+	t.Parallel()
+
+	var stderr bytes.Buffer
+	stdout := failingWriter{err: errors.New("broken pipe")}
+	code := runCommand(t.Context(), []string{"--help"}, stdout, &stderr, unexpectedBackend(t))
+
+	if code != 1 {
+		t.Fatalf("runCommand() = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "write stdout: broken pipe") {
+		t.Fatalf("stderr = %q", stderr.String())
 	}
 }
 
@@ -294,7 +432,7 @@ func TestRunCommandReportsRunAndCloseFailures(t *testing.T) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	code := runCommand(t.Context(), &stdout, &stderr, func() (backendCloser, error) {
+	code := runCommand(t.Context(), nil, &stdout, &stderr, func() (backendCloser, error) {
 		return backend, nil
 	})
 
@@ -308,6 +446,15 @@ func TestRunCommandReportsRunAndCloseFailures(t *testing.T) {
 	}
 	if backend.closeCalls != 1 {
 		t.Fatalf("close calls = %d, want 1", backend.closeCalls)
+	}
+}
+
+// unexpectedBackend fails the test if the command tries to reach Docker.
+func unexpectedBackend(t *testing.T) backendFactory {
+	t.Helper()
+	return func() (backendCloser, error) {
+		t.Error("backend was created")
+		return nil, errors.New("unexpected backend")
 	}
 }
 

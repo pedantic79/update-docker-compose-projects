@@ -2,16 +2,47 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	dockerbackend "github.com/pedantic79/update-docker-compose-projects/internal/docker"
 	"github.com/pedantic79/update-docker-compose-projects/internal/updater"
 	"golang.org/x/term"
+)
+
+const commandName = "update-docker-compose-projects"
+
+const (
+	exitOK      = 0
+	exitFailure = 1
+	exitUsage   = 2
+)
+
+// helpText is the short summary printed by --help.
+//
+//go:embed help.txt
+var helpText string
+
+// agentHelpText is the full guide printed by --agent-help. Agents decide
+// whether and how to run the command from this text alone, so keep it accurate
+// when behavior changes.
+//
+//go:embed agent-help.txt
+var agentHelpText string
+
+type mode int
+
+const (
+	modeHelp mode = iota
+	modeAgentHelp
+	modeDryRun
+	modeUpdate
 )
 
 type backendCloser interface {
@@ -26,22 +57,41 @@ func main() {
 	// The first signal requests a graceful stop. Restore default signal
 	// handling afterwards so a second signal terminates a stuck operation.
 	context.AfterFunc(ctx, stop)
-	code := runCommand(ctx, os.Stdout, os.Stderr, func() (backendCloser, error) {
+	code := runCommand(ctx, os.Args[1:], os.Stdout, os.Stderr, func() (backendCloser, error) {
 		return dockerbackend.New()
 	})
 	stop()
 	os.Exit(code)
 }
 
-func runCommand(ctx context.Context, stdout, stderr io.Writer, factory backendFactory) int {
+func runCommand(
+	ctx context.Context,
+	args []string,
+	stdout, stderr io.Writer,
+	factory backendFactory,
+) int {
+	// Parse before creating the backend so help and usage errors never contact
+	// Docker or start an update.
+	selected, err := parseArgs(args)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%v\nRun '%s --help' for usage.\n", err, commandName)
+		return exitUsage
+	}
+	switch selected {
+	case modeHelp:
+		return printHelp(stdout, stderr, helpText)
+	case modeAgentHelp:
+		return printHelp(stdout, stderr, agentHelpText)
+	}
+
 	backend, err := factory()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "initialize: %v\n", err)
-		return 1
+		return exitFailure
 	}
 
 	reporter := newConsoleReporter(stdout, stderr)
-	_, runErr := updater.New(backend, reporter).Run(ctx)
+	runErr := runUpdate(ctx, updater.New(backend, reporter), reporter, selected == modeDryRun)
 
 	closeErr := backend.Close()
 	if closeErr != nil {
@@ -49,9 +99,58 @@ func runCommand(ctx context.Context, stdout, stderr io.Writer, factory backendFa
 	}
 	if err := errors.Join(runErr, closeErr); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
-		return 1
+		return exitFailure
 	}
-	return 0
+	return exitOK
+}
+
+func runUpdate(
+	ctx context.Context,
+	update *updater.Updater,
+	reporter *consoleReporter,
+	dryRun bool,
+) error {
+	if !dryRun {
+		_, err := update.Run(ctx)
+		return err
+	}
+
+	if err := reporter.DryRunStarted(); err != nil {
+		return err
+	}
+	_, err := update.DryRun(ctx)
+	return err
+}
+
+func printHelp(stdout, stderr io.Writer, text string) int {
+	if err := writef(stdout, "stdout", "%s", text); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return exitFailure
+	}
+	return exitOK
+}
+
+// parseArgs accepts exactly one documented flag. Matching literally, rather
+// than with the flag package, keeps forms such as --dry-run=false or a bare --
+// from starting a real update: only an empty argument list does that.
+func parseArgs(args []string) (mode, error) {
+	if len(args) == 0 {
+		return modeUpdate, nil
+	}
+	if len(args) > 1 {
+		return modeHelp, fmt.Errorf("expected at most one flag, got %d arguments", len(args))
+	}
+
+	switch args[0] {
+	case "-h", "--help":
+		return modeHelp, nil
+	case "--agent-help":
+		return modeAgentHelp, nil
+	case "--dry-run":
+		return modeDryRun, nil
+	default:
+		return modeHelp, fmt.Errorf("unknown argument %q", args[0])
+	}
 }
 
 const (
@@ -84,6 +183,12 @@ func supportsColor(writer io.Writer) bool {
 	return ok && term.IsTerminal(int(file.Fd()))
 }
 
+// DryRunStarted states up front that the projects listed next are a preview.
+func (r *consoleReporter) DryRunStarted() error {
+	r.started = true
+	return r.outf("Dry run: nothing will be changed.\n")
+}
+
 func (r *consoleReporter) ProjectStarted(project updater.ProjectRef) error {
 	if r.started {
 		if err := r.outf("\n"); err != nil {
@@ -103,14 +208,18 @@ func (r *consoleReporter) ProjectStarted(project updater.ProjectRef) error {
 }
 
 func (r *consoleReporter) ProjectFinished(project updater.ProjectResult) error {
-	if project.Status == updater.ProjectSkipped {
+	switch project.Status {
+	case updater.ProjectSkipped:
 		return r.errf(
 			"skipping %s: %s\n",
 			colorize(r.stderrColor, ansiRed, project.Name),
 			project.Reason,
 		)
+	case updater.ProjectPlanned:
+		return r.outf("would update: %s\n", strings.Join(project.Services, ", "))
+	default:
+		return nil
 	}
-	return nil
 }
 
 func (r *consoleReporter) PruneStarted() error {

@@ -63,6 +63,56 @@ func TestRunConvergesEligibleProjectsAndSkipsStoppedProjects(t *testing.T) {
 	}
 }
 
+func TestDryRunReportsProjectsWithoutMutation(t *testing.T) {
+	t.Parallel()
+
+	discoverErr := errors.New("bad labels")
+	backend := &fakeBackend{projects: []ProjectRef{
+		{Name: "broken", Err: discoverErr},
+		{Name: "running", Services: []string{"db", "web"}},
+		{Name: "stopped"},
+	}}
+
+	result, err := New(backend, nil).DryRun(t.Context())
+
+	if !errors.Is(err, discoverErr) {
+		t.Fatalf("DryRun() error = %v, want %v", err, discoverErr)
+	}
+	if want := []string{"discover"}; !slices.Equal(backend.calls, want) {
+		t.Fatalf("calls = %v, want %v", backend.calls, want)
+	}
+	wantStatuses := []ProjectStatus{ProjectFailed, ProjectPlanned, ProjectSkipped}
+	if got := statuses(result.Projects); !slices.Equal(got, wantStatuses) {
+		t.Fatalf("statuses = %v, want %v", got, wantStatuses)
+	}
+	if want := []string{"db", "web"}; !slices.Equal(result.Projects[1].Services, want) {
+		t.Fatalf("planned services = %v, want %v", result.Projects[1].Services, want)
+	}
+	if result.PruneAttempted {
+		t.Fatal("dry run attempted a prune")
+	}
+}
+
+func TestDryRunStopsWhenReportingFails(t *testing.T) {
+	t.Parallel()
+
+	reportErr := errors.New("broken pipe")
+	backend := &fakeBackend{projects: []ProjectRef{
+		{Name: "first", Services: []string{"web"}},
+		{Name: "second", Services: []string{"web"}},
+	}}
+	reporter := &recordingReporter{failures: map[string]error{"finish:first:planned": reportErr}}
+
+	result, err := New(backend, reporter).DryRun(t.Context())
+
+	if !errors.Is(err, reportErr) {
+		t.Fatalf("DryRun() error = %v, want %v", err, reportErr)
+	}
+	if len(result.Projects) != 1 {
+		t.Fatalf("project results = %d, want 1", len(result.Projects))
+	}
+}
+
 func TestRunCompletesEachProjectBeforeStartingTheNext(t *testing.T) {
 	t.Parallel()
 

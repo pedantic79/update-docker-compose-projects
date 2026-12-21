@@ -8,7 +8,7 @@ Updates the currently running services in Docker Compose projects:
 3. Pulls images for the running services.
 4. Runs Compose convergence so only services whose image or configuration
    diverged are recreated.
-5. Prunes unused images once after at least one pull attempt.
+5. Prunes dangling images once after at least one pull attempt.
 
 Failures are isolated by project. A project whose containers cannot be listed
 or carry inconsistent Compose metadata is reported as failed and left
@@ -25,6 +25,22 @@ Project names and statuses are colored when output is connected to a terminal;
 redirected output and environments using `NO_COLOR` remain plain text.
 This output contract and its rationale are recorded in
 [ADR 0001](docs/adr/adr-0001-project-scoped-progress-output.md).
+
+## Usage
+
+```sh
+update-docker-compose-projects                # update all projects now
+update-docker-compose-projects --dry-run      # list what would be updated
+update-docker-compose-projects --help         # short summary (also -h)
+update-docker-compose-projects --agent-help   # full guide for AI agents and scripts
+```
+
+`--dry-run` lists the projects and running services in scope. It does not
+contact registries, so it cannot tell which services have a newer image.
+
+The help texts are in [help.txt](help.txt) and
+[agent-help.txt](agent-help.txt). Update them when behavior changes. Any other
+argument or combination exits with code 2 before Docker is contacted.
 
 ## Tests
 

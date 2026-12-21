@@ -61,13 +61,18 @@ const (
 	ProjectConverged ProjectStatus = "converged"
 	ProjectSkipped   ProjectStatus = "skipped"
 	ProjectFailed    ProjectStatus = "failed"
+	// ProjectPlanned marks a project that a dry run would have converged.
+	ProjectPlanned ProjectStatus = "planned"
 )
 
 type ProjectResult struct {
 	Name   string
 	Status ProjectStatus
 	Reason string
-	Err    error
+	// Services lists the running services a dry run selected. It is set only
+	// for ProjectPlanned.
+	Services []string
+	Err      error
 }
 
 type RunResult struct {
@@ -93,6 +98,16 @@ func New(backend Backend, reporter Reporter) *Updater {
 // Only a failure to discover the batch itself stops the run before any change;
 // a project that could not be discovered is reported as failed.
 func (u *Updater) Run(ctx context.Context) (RunResult, error) {
+	return u.run(ctx, false)
+}
+
+// DryRun discovers and reports the same projects as Run, but opens, pulls,
+// converges, and prunes nothing.
+func (u *Updater) DryRun(ctx context.Context) (RunResult, error) {
+	return u.run(ctx, true)
+}
+
+func (u *Updater) run(ctx context.Context, dryRun bool) (RunResult, error) {
 	var result RunResult
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -130,6 +145,16 @@ func (u *Updater) Run(ctx context.Context) (RunResult, error) {
 		if !ref.Eligible() {
 			projectResult.Status = ProjectSkipped
 			projectResult.Reason = "no running services"
+			if err := u.finishProject(&result, projectResult); err != nil {
+				runErrors = append(runErrors, err)
+				break
+			}
+			continue
+		}
+
+		if dryRun {
+			projectResult.Status = ProjectPlanned
+			projectResult.Services = ref.Services
 			if err := u.finishProject(&result, projectResult); err != nil {
 				runErrors = append(runErrors, err)
 				break

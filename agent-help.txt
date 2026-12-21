@@ -1,0 +1,92 @@
+update-docker-compose-projects - update every running Docker Compose project on a Docker host
+
+USAGE
+  update-docker-compose-projects                Update all projects now
+  update-docker-compose-projects --dry-run      List what would be updated
+  update-docker-compose-projects --agent-help   Print this guide
+  update-docker-compose-projects --help         Print a short summary (also -h)
+
+  Only the first form changes anything. Pass at most one flag. Any other argument
+  or combination is rejected with exit code 2 before Docker is contacted.
+
+WARNING
+  Running without arguments changes the host immediately. There is no
+  confirmation prompt and no way to select a single project.
+  Services with a newer image or changed configuration are recreated, which
+  briefly interrupts them.
+
+WHAT IT DOES
+  1. Finds every Compose project known to the Docker daemon and the services
+     running in each. It reads container labels, so projects are found whatever
+     the current directory is.
+  2. For each project in name order, one at a time:
+       a. Reloads the Compose and environment files the project was started with.
+       b. Pulls images for the running services, subject to each service's
+          pull_policy.
+       c. Brings the running services in line with the Compose files, like
+          "docker compose up -d" limited to those services. Containers whose
+          image or configuration changed are recreated, and replica counts are
+          reset to the Compose files, so a manual --scale is lost.
+  3. If any pull was attempted, prunes dangling (untagged, unused) images once.
+     This covers the whole Docker host, not only images from Compose projects.
+
+DRY RUN
+  --dry-run performs step 1 only, then lists each project with the running
+  services an update would cover, or the reason it would be skipped.
+  It does not contact registries or read Compose files, so it cannot tell which
+  services have a newer image, and a clean dry run does not guarantee that the
+  update will succeed.
+
+WHAT IT LEAVES ALONE
+  - Projects with no running services, which are reported as skipped.
+  - Stopped, paused or restarting services, even when a running service depends
+    on them.
+  - Containers from "docker compose run", Compose jobs, and containers that
+    Compose does not manage.
+  - Orphaned containers and volumes, which are never removed.
+  - Services with a "build" section, which are normally not pulled or rebuilt.
+    Compose may still pull or build a missing image, and pull_policy can force
+    either.
+  - Compose files, which are never edited. An image pinned to a fixed tag or
+    digest stays on that tag or digest.
+
+REQUIREMENTS
+  - Access to a Docker daemon, chosen as the docker CLI does: DOCKER_HOST, then
+    DOCKER_CONTEXT, then the current docker context.
+  - Each project's Compose and environment files, readable on this machine at
+    the paths recorded when the project was started.
+  - Any shell variables the Compose files use, set as they were when the project
+    was started. They are not recorded, and --dry-run cannot detect the problem:
+    a missing or different value can recreate a service with the wrong
+    configuration and still exit 0.
+  - Registry credentials in the Docker config for any private images.
+
+OUTPUT
+  Text for people, not a stable machine-readable format. Use the exit code to
+  determine success.
+  stdout  "Name:<project>, Status:<state>(<count>)" before each project, then
+          "Pruning images..." and "Pruned unused images." at the end.
+          With --dry-run: "Dry run: nothing will be changed." first, then
+          "would update: <service>, <service>" under each project to update.
+  stderr  Pull and recreate progress, "skipping <project>: no running services",
+          and all errors, printed together at the end of the run.
+  Color is used only on a terminal. Set NO_COLOR=1 to disable it.
+
+EXIT CODES
+  0  Every project was processed without error or was skipped.
+  1  Something failed or the run was interrupted. Other projects may still have
+     been updated: one project's failure does not stop the rest.
+  2  Invalid arguments. Nothing was changed.
+
+NOTES FOR AI AGENTS AND SCRIPTS
+  - Run --dry-run first to see which projects and services are in scope.
+  - Get the user's approval before updating unless they asked for the update.
+  - Runs can take many minutes while images download. Use a long timeout.
+  - There are no interactive prompts.
+  - One interrupt (SIGINT or SIGTERM) stops gracefully and skips pruning; a
+    second kills the process immediately. Interrupting can leave a project
+    partly updated.
+  - A failed or interrupted update can leave a service replaced but not started.
+    Running again ignores stopped services and can still exit 0. After a
+    failure, compare the running services with the earlier --dry-run list and
+    start any that are missing before running this again.
